@@ -10,6 +10,34 @@ using grpc::ServerContext;
 using grpc::experimental::ClientInterceptorFactoryInterface;
 using grpc::experimental::CreateCustomChannelWithInterceptors;
 
+class RaftServiceImpl final : public raftpb::RaftService::Service {
+public:
+  explicit RaftServiceImpl(Raft* raft) : raft_(raft) {}
+
+  grpc::Status RequestVote(
+      grpc::ServerContext* context,
+      const raftpb::RequestVoteRequest* request,
+      raftpb::RequestVoteReply* reply) override {
+
+    reply->set_term(0);
+    reply->set_votegranted(false);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status AppendEntries(
+      grpc::ServerContext* context,
+      const raftpb::AppendEntriesRequest* request,
+      raftpb::AppendEntriesReply* reply) override {
+
+    reply->set_term(0);
+    reply->set_success(true);
+    return grpc::Status::OK;
+  }
+
+private:
+  Raft* raft_;
+};
+
 Raft::Raft(const Config &config, MessageQueue<ApplyResult> &ready)
     : logger(utils::logger::get_logger(config.id)), id(config.id), listening_addr(config.addr),
       peer_addrs(config.peer_addrs), dead(false), ready_queue(ready)
