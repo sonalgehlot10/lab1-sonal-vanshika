@@ -17,6 +17,9 @@ ServiceDiscovery:
     hostname: 127.0.0.1
     managed:
       type: emqx
+      emqx_flags:
+        - -e
+        - ERL_FlAGS="+cfalse"
 
 Conf:
   on_exit: kill

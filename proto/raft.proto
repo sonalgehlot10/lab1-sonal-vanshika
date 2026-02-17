@@ -24,10 +24,18 @@ message AppendEntriesRequest {
   uint64 leaderId = 2;
   uint64 prevLogIndex = 3;
   uint64 prevLogTerm = 4;
-  uint64 leaderCommit = 5;
+  repeated Entry entries = 5; //added
+  uint64 leaderCommit = 6;
 }
 
 message AppendEntriesReply {
   uint64 term = 1;
   bool success = 2;
+}
+
+//added
+message Entry {
+  uint64 term = 1;           
+  uint64 index = 2;          
+  string data = 3;           
 }
