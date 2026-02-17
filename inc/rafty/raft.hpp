@@ -57,6 +57,8 @@ enum class Role {
 };
 
 class Raft {
+  friend class RaftServiceImpl;
+  
 public:
   Raft(const Config &config, MessageQueue<ApplyResult> &ready);
   ~Raft();
@@ -77,11 +79,6 @@ public:
   bool is_dead() const;
   void kill();
 
-  // RPC handler implementations (called by RaftServiceImpl)
-  void handle_request_vote(const raftpb::RequestVoteRequest* request,
-                          raftpb::RequestVoteReply* reply);
-  void handle_append_entries(const raftpb::AppendEntriesRequest* request,
-                            raftpb::AppendEntriesReply* reply);
 
 private:
   // WARN: do not modify `create_context` and `apply`.
@@ -128,17 +125,7 @@ private:
   uint64_t voted_for_;
   Role role_;
   uint64_t leader_id_;
-  
-  // Volatile state
-  uint64_t commit_index_;
-  uint64_t last_applied_;
-  
-  // Leader state (reinitialized after election)
-  std::unordered_map<uint64_t, uint64_t> next_index_;
-  std::unordered_map<uint64_t, uint64_t> match_index_;
-  
-  // Log entries
-  std::vector<std::string> log_;  // Simplified log for lab 1
+
   
   // Timing
   std::chrono::steady_clock::time_point last_heartbeat_;

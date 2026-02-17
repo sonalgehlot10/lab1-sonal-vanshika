@@ -15,7 +15,46 @@ grpc::Status RaftServiceImpl::RequestVote(
     grpc::ServerContext* context,
     const raftpb::RequestVoteRequest* request,
     raftpb::RequestVoteReply* reply) {
-  raft_->handle_request_vote(request, reply);
+  std::lock_guard<std::mutex> lock(raft_->mtx);
+
+  raft_->logger->debug("Received RequestVote from {} for term {}",
+                       request->candidateid(), request->term());
+
+  // Reply false if term < currentTerm (§5.1)
+  if (request->term() < raft_->current_term_) {
+    reply->set_term(raft_->current_term_);
+    reply->set_votegranted(false);
+    raft_->logger->debug("Rejected vote for {} – stale term {} < {}",
+                         request->candidateid(), request->term(),
+                         raft_->current_term_);
+    return grpc::Status::OK;
+  }
+
+  // If term T > currentTerm: update term and convert to follower (§5.1)
+  if (request->term() > raft_->current_term_) {
+    raft_->logger->info("Discovered higher term {} from candidate {}, stepping down",
+                        request->term(), request->candidateid());
+    raft_->become_follower(request->term());
+    raft_->reset_election_timer();
+  }
+
+  // Grant vote if votedFor is null or candidateId, and candidate's log is
+  // at least as up-to-date as receiver's log (§5.2, §5.4)
+  bool vote_granted = false;
+  if (raft_->voted_for_ == 0 || raft_->voted_for_ == request->candidateid()) {
+    vote_granted = true;
+    raft_->voted_for_ = request->candidateid();
+    raft_->reset_election_timer(); // reset so we give the candidate time to win
+    raft_->logger->info("Granted vote to {} for term {}",
+                        request->candidateid(), raft_->current_term_);
+  } else {
+    raft_->logger->debug("Rejected vote for {} – already voted for {} in term {}",
+                         request->candidateid(), raft_->voted_for_,
+                         raft_->current_term_);
+  }
+
+  reply->set_term(raft_->current_term_);
+  reply->set_votegranted(vote_granted);
   return grpc::Status::OK;
 }
 
@@ -23,7 +62,43 @@ grpc::Status RaftServiceImpl::AppendEntries(
     grpc::ServerContext* context,
     const raftpb::AppendEntriesRequest* request,
     raftpb::AppendEntriesReply* reply) {
-  raft_->handle_append_entries(request, reply);
+  std::lock_guard<std::mutex> lock(raft_->mtx);
+
+  raft_->logger->debug("Received AppendEntries from {} for term {} (heartbeat: {})",
+                       request->leaderid(), request->term(),
+                       request->entries_size() == 0);
+
+  // Reply false if term < currentTerm (§5.1)
+  if (request->term() < raft_->current_term_) {
+    reply->set_term(raft_->current_term_);
+    reply->set_success(false);
+    raft_->logger->debug("Rejected AppendEntries from {} – stale term {} < {}",
+                         request->leaderid(), request->term(),
+                         raft_->current_term_);
+    return grpc::Status::OK;
+  }
+
+  // If term T > currentTerm: update term and convert to follower (§5.1)
+  if (request->term() > raft_->current_term_) {
+    raft_->logger->info("Discovered higher term {} from leader {}, stepping down",
+                        request->term(), request->leaderid());
+    raft_->become_follower(request->term());
+  }
+
+  // Valid message from current-term leader – reset election timer
+  raft_->reset_election_timer();
+  raft_->leader_id_ = request->leaderid();
+
+  // A candidate that receives a valid AppendEntries from the current term's
+  // leader must revert to follower (§5.2)
+  if (raft_->role_ == Role::CANDIDATE) {
+    raft_->logger->info("Recognized leader {} in term {}, reverting to follower",
+                        request->leaderid(), raft_->current_term_);
+    raft_->role_ = Role::FOLLOWER;
+  }
+
+  reply->set_term(raft_->current_term_);
+  reply->set_success(true);
   return grpc::Status::OK;
 }
 
@@ -31,8 +106,7 @@ Raft::Raft(const Config &config, MessageQueue<ApplyResult> &ready)
     : logger(utils::logger::get_logger(config.id)), id(config.id), listening_addr(config.addr),
       peer_addrs(config.peer_addrs), dead(false), ready_queue(ready),
   // TODO: add more field if desired
-      current_term_(0), voted_for_(0), role_(Role::FOLLOWER), leader_id_(0),
-      commit_index_(0), last_applied_(0), running_(false)
+      current_term_(0), voted_for_(0), role_(Role::FOLLOWER), leader_id_(0), running_(false)
 {
   // TODO: finish it
   this->service_ = std::make_unique<RaftServiceImpl>(this);
@@ -69,113 +143,15 @@ State Raft::get_state() const {
 
 ProposalResult Raft::propose(const std::string &data) {
   // TODO: lab 2
-  ProposalResult result;
-  result.index = 0;
-  result.term = 0;
-  result.is_leader = false;
-  return result;
+  return {0,0,false};
 }
 
 ProposalResult Raft::propose_sync(const std::string &data) {
   // TODO: lab 3
-  ProposalResult result;
-  result.index = 0;
-  result.term = 0;
-  result.is_leader = false;
-  return result;
+  return {0,0,false};
 }
 
 // TODO: add more functions if desired.
-// RPC Handler Implementations
-
-void Raft::handle_request_vote(const raftpb::RequestVoteRequest* request,
-                               raftpb::RequestVoteReply* reply) {
-  std::lock_guard<std::mutex> lock(mtx);
-  
-  logger->debug("Received RequestVote from {} for term {}", 
-               request->candidateid(), request->term());
-  
-  // Reply false if term < currentTerm (§5.1)
-  if (request->term() < current_term_) {
-    reply->set_term(current_term_);
-    reply->set_votegranted(false);
-    logger->debug("Rejected vote for {} - stale term {} < {}", 
-                 request->candidateid(), request->term(), current_term_);
-    return;
-  }
-  
-  // If RPC request or response contains term T > currentTerm:
-  // set currentTerm = T, convert to follower (§5.1)
-  if (request->term() > current_term_) {
-    logger->info("Discovered higher term {} from candidate {}, updating from term {}", 
-                request->term(), request->candidateid(), current_term_);
-    become_follower(request->term());
-  }
-  
-  // Grant vote if:
-  // 1. Haven't voted in this term (votedFor is null or candidateId)
-  // 2. Candidate's log is at least as up-to-date as receiver's log
-  bool vote_granted = false;
-  
-  if ((voted_for_ == 0 || voted_for_ == request->candidateid())) {
-    // For lab 1, we don't have log entries yet, so always grant if term matches
-    // and we haven't voted for someone else
-    vote_granted = true;
-    voted_for_ = request->candidateid();
-    reset_election_timer();
-    logger->info("Granted vote to {} for term {}", request->candidateid(), request->term());
-  } else {
-    logger->debug("Rejected vote for {} - already voted for {} in term {}", 
-                 request->candidateid(), voted_for_, current_term_);
-  }
-  
-  reply->set_term(current_term_);
-  reply->set_votegranted(vote_granted);
-}
-
-void Raft::handle_append_entries(const raftpb::AppendEntriesRequest* request,
-                                 raftpb::AppendEntriesReply* reply) {
-  std::lock_guard<std::mutex> lock(mtx);
-  
-  logger->debug("Received AppendEntries from {} for term {} (heartbeat: {})", 
-               request->leaderid(), request->term(), 
-               request->entries_size() == 0);
-  
-  // Reply false if term < currentTerm (§5.1)
-  if (request->term() < current_term_) {
-    reply->set_term(current_term_);
-    reply->set_success(false);
-    logger->debug("Rejected AppendEntries from {} - stale term {} < {}", 
-                 request->leaderid(), request->term(), current_term_);
-    return;
-  }
-  
-  // If RPC request or response contains term T > currentTerm:
-  // set currentTerm = T, convert to follower (§5.1)
-  if (request->term() > current_term_) {
-    logger->info("Discovered higher term {} from leader {}, updating from term {}", 
-                request->term(), request->leaderid(), current_term_);
-    become_follower(request->term());
-  }
-  
-  // Reset election timer - we heard from the leader
-  reset_election_timer();
-  
-  // Update leader id
-  leader_id_ = request->leaderid();
-  
-  // If we're a candidate and we receive AppendEntries from current term leader,
-  // recognize the leader and become follower
-  if (role_ == Role::CANDIDATE && request->term() == current_term_) {
-    logger->info("Recognized leader {} in term {}, becoming follower", 
-                request->leaderid(), current_term_);
-    role_ = Role::FOLLOWER;
-  }
-  
-  // For lab 1, just accept heartbeats
-  reply->set_term(current_term_);
-  reply->set_success(true);
-}
 
 // Helper function implementations
 
@@ -194,13 +170,12 @@ void Raft::reset_election_timer() {
 void Raft::election_timer_thread() {
   logger->info("Election timer thread started for instance {}", id);
   
-  while (running_.load() && !is_dead()) {
+  while (running_.load()) {
     int timeout_ms = get_random_election_timeout();
     std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
     
-    if (!running_.load() || is_dead()) {
-      break;
-    }
+    if (!running_.load()) break;
+    if (is_dead()) continue;
     
     // Check if election timeout has elapsed
     std::lock_guard<std::mutex> lock(mtx);
@@ -223,12 +198,11 @@ void Raft::heartbeat_timer_thread() {
   
   const int heartbeat_interval_ms = 50; // Send heartbeats every 50ms
   
-  while (running_.load() && !is_dead()) {
+  while (running_.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(heartbeat_interval_ms));
     
-    if (!running_.load() || is_dead()) {
-      break;
-    }
+    if (!running_.load()) break;
+    if (is_dead()) continue;
     
     std::lock_guard<std::mutex> lock(mtx);
     
@@ -271,12 +245,6 @@ void Raft::become_leader() {
   
   role_ = Role::LEADER;
   leader_id_ = id;
-  
-  // Initialize leader state (for future labs)
-  for (const auto& peer : peer_addrs) {
-    next_index_[peer.first] = log_.size();
-    match_index_[peer.first] = 0;
-  }
   
   // Send initial heartbeat immediately
   send_heartbeats();
@@ -341,6 +309,7 @@ void Raft::start_election() {
       if (reply.term() > current_term_) {
         logger->info("Discovered higher term {} during election, stepping down", reply.term());
         become_follower(reply.term());
+        reset_election_timer();
         return;
       }
       
