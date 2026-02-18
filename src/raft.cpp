@@ -10,7 +10,6 @@ using grpc::ServerContext;
 using grpc::experimental::ClientInterceptorFactoryInterface;
 using grpc::experimental::CreateCustomChannelWithInterceptors;
 
-// RaftServiceImpl RPC handler implementations
 grpc::Status RaftServiceImpl::RequestVote(
     grpc::ServerContext* context,
     const raftpb::RequestVoteRequest* request,
@@ -50,9 +49,7 @@ void Raft::run() {
   logger->info("Starting Raft instance {}", id);
   running_.store(true);
   reset_election_timer();
-  // Start election timer thread
   election_thread_ = std::thread(&Raft::election_timer_thread, this);
-  // Start heartbeat timer thread (for when we become leader)
   heartbeat_thread_ = std::thread(&Raft::heartbeat_timer_thread, this);
 }
 
@@ -86,7 +83,6 @@ ProposalResult Raft::propose_sync(const std::string &data) {
 }
 
 // TODO: add more functions if desired.
-// RPC Handler Implementations
 
 void Raft::handle_request_vote(const raftpb::RequestVoteRequest* request,
                                raftpb::RequestVoteReply* reply) {
@@ -95,7 +91,6 @@ void Raft::handle_request_vote(const raftpb::RequestVoteRequest* request,
   logger->debug("Received RequestVote from {} for term {}", 
                request->candidateid(), request->term());
   
-  // Reply false if term < currentTerm (§5.1)
   if (request->term() < current_term_) {
     reply->set_term(current_term_);
     reply->set_votegranted(false);
@@ -104,22 +99,17 @@ void Raft::handle_request_vote(const raftpb::RequestVoteRequest* request,
     return;
   }
   
-  // If RPC request or response contains term T > currentTerm:
-  // set currentTerm = T, convert to follower (§5.1)
+
   if (request->term() > current_term_) {
     logger->info("Discovered higher term {} from candidate {}, updating from term {}", 
                 request->term(), request->candidateid(), current_term_);
     become_follower(request->term());
   }
   
-  // Grant vote if:
-  // 1. Haven't voted in this term (votedFor is null or candidateId)
-  // 2. Candidate's log is at least as up-to-date as receiver's log
+
   bool vote_granted = false;
   
   if ((voted_for_ == 0 || voted_for_ == request->candidateid())) {
-    // For lab 1, we don't have log entries yet, so always grant if term matches
-    // and we haven't voted for someone else
     vote_granted = true;
     voted_for_ = request->candidateid();
     reset_election_timer();
@@ -141,7 +131,6 @@ void Raft::handle_append_entries(const raftpb::AppendEntriesRequest* request,
                request->leaderid(), request->term(), 
                request->entries_size() == 0);
   
-  // Reply false if term < currentTerm (§5.1)
   if (request->term() < current_term_) {
     reply->set_term(current_term_);
     reply->set_success(false);
@@ -150,44 +139,34 @@ void Raft::handle_append_entries(const raftpb::AppendEntriesRequest* request,
     return;
   }
   
-  // If RPC request or response contains term T > currentTerm:
-  // set currentTerm = T, convert to follower (§5.1)
   if (request->term() > current_term_) {
     logger->info("Discovered higher term {} from leader {}, updating from term {}", 
                 request->term(), request->leaderid(), current_term_);
     become_follower(request->term());
   }
   
-  // Reset election timer - we heard from the leader
   reset_election_timer();
   
-  // Update leader id
   leader_id_ = request->leaderid();
   
-  // If we're a candidate and we receive AppendEntries from current term leader,
-  // recognize the leader and become follower
   if (role_ == Role::CANDIDATE && request->term() == current_term_) {
     logger->info("Recognized leader {} in term {}, becoming follower", 
                 request->leaderid(), current_term_);
     role_ = Role::FOLLOWER;
   }
   
-  // For lab 1, just accept heartbeats
   reply->set_term(current_term_);
   reply->set_success(true);
 }
 
-// Helper function implementations
 
 int Raft::get_random_election_timeout() const {
-  // Election timeout between 150-300ms as recommended in the paper
   static thread_local std::mt19937 rng(std::random_device{}());
   std::uniform_int_distribution<int> dist(150, 300);
   return dist(rng);
 }
 
 void Raft::reset_election_timer() {
-  // Note: caller must hold mtx lock
   last_heartbeat_ = std::chrono::steady_clock::now();
 }
 
@@ -202,13 +181,11 @@ void Raft::election_timer_thread() {
       break;
     }
     
-    // Check if election timeout has elapsed
     std::lock_guard<std::mutex> lock(mtx);
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - last_heartbeat_).count();
     
-    // If we're not the leader and haven't heard from leader, start election
     if (role_ != Role::LEADER && elapsed >= timeout_ms) {
       logger->info("Election timeout elapsed ({} ms), starting election", elapsed);
       start_election();
@@ -221,7 +198,7 @@ void Raft::election_timer_thread() {
 void Raft::heartbeat_timer_thread() {
   logger->info("Heartbeat timer thread started for instance {}", id);
   
-  const int heartbeat_interval_ms = 50; // Send heartbeats every 50ms
+  const int heartbeat_interval_ms = 50;
   
   while (running_.load() && !is_dead()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(heartbeat_interval_ms));
@@ -232,7 +209,6 @@ void Raft::heartbeat_timer_thread() {
     
     std::lock_guard<std::mutex> lock(mtx);
     
-    // Only send heartbeats if we're the leader
     if (role_ == Role::LEADER) {
       send_heartbeats();
     }
@@ -242,7 +218,6 @@ void Raft::heartbeat_timer_thread() {
 }
 
 void Raft::become_follower(uint64_t new_term) {
-  // Note: caller must hold mtx lock
   logger->info("Instance {} becoming follower for term {}", id, new_term);
   
   current_term_ = new_term;
@@ -250,55 +225,46 @@ void Raft::become_follower(uint64_t new_term) {
   voted_for_ = 0;
   leader_id_ = 0;
   
-  // Don't reset election timer here - let the caller decide
 }
 
 void Raft::become_candidate() {
-  // Note: caller must hold mtx lock
   logger->info("Instance {} becoming candidate for term {}", id, current_term_ + 1);
   
   role_ = Role::CANDIDATE;
   current_term_++;
-  voted_for_ = id; // Vote for self
+  voted_for_ = id;
   leader_id_ = 0;
   
   reset_election_timer();
 }
 
 void Raft::become_leader() {
-  // Note: caller must hold mtx lock
   logger->info("Instance {} becoming leader for term {}", id, current_term_);
   
   role_ = Role::LEADER;
   leader_id_ = id;
   
-  // Initialize leader state (for future labs)
   for (const auto& peer : peer_addrs) {
     next_index_[peer.first] = log_.size();
     match_index_[peer.first] = 0;
   }
   
-  // Send initial heartbeat immediately
   send_heartbeats();
 }
 
 void Raft::start_election() {
-  // Note: caller must hold mtx lock
   
-  // Transition to candidate
   become_candidate();
   
   logger->info("Instance {} starting election for term {}", id, current_term_);
   
   uint64_t election_term = current_term_;
-  int total_peers = peer_addrs.size() + 1; // Include self
+  int total_peers = peer_addrs.size() + 1;
   int votes_needed = total_peers / 2 + 1;
   
-  // Use a shared counter for votes
-  auto votes_received = std::make_shared<std::atomic<int>>(1); // Vote for self
+  auto votes_received = std::make_shared<std::atomic<int>>(1);
   auto election_won = std::make_shared<std::atomic<bool>>(false);
   
-  // Request votes from all peers
   for (const auto& peer : peer_addrs) {
     uint64_t peer_id = peer.first;
     
@@ -311,7 +277,7 @@ void Raft::start_election() {
       raftpb::RequestVoteRequest request;
       request.set_term(election_term);
       request.set_candidateid(this->id);
-      request.set_lastlogindex(0);  // Simplified for lab 1
+      request.set_lastlogindex(0);
       request.set_lastlogterm(0);
       
       raftpb::RequestVoteReply reply;
@@ -337,14 +303,12 @@ void Raft::start_election() {
       
       std::lock_guard<std::mutex> lock(mtx);
       
-      // If we discover a higher term, become follower
       if (reply.term() > current_term_) {
         logger->info("Discovered higher term {} during election, stepping down", reply.term());
         become_follower(reply.term());
         return;
       }
       
-      // Only count vote if we're still a candidate in the same term
       if (role_ != Role::CANDIDATE || current_term_ != election_term) {
         return;
       }
@@ -353,10 +317,11 @@ void Raft::start_election() {
         int current_votes = votes_received->fetch_add(1) + 1;
         logger->info("Received vote from {} ({}/{})", peer_id, current_votes, votes_needed);
         
-        // Check if we've won the election
         if (current_votes >= votes_needed && !election_won->exchange(true)) {
-          logger->info("Won election with {} votes", current_votes);
-          become_leader();
+          if (role_ == Role::CANDIDATE && current_term_ == election_term) {
+            logger->info("Won election with {} votes", current_votes);
+            become_leader();
+          }
         }
       } else {
         logger->debug("Vote denied by {} for term {}", peer_id, election_term);
@@ -366,13 +331,11 @@ void Raft::start_election() {
 }
 
 void Raft::send_heartbeats() {
-  // Note: caller must hold mtx lock
   
   logger->debug("Leader {} sending heartbeats for term {}", id, current_term_);
   
   uint64_t heartbeat_term = current_term_;
   
-  // Send AppendEntries (heartbeat) to all peers
   for (const auto& peer : peer_addrs) {
     uint64_t peer_id = peer.first;
     
@@ -384,10 +347,9 @@ void Raft::send_heartbeats() {
       raftpb::AppendEntriesRequest request;
       request.set_term(heartbeat_term);
       request.set_leaderid(this->id);
-      request.set_prevlogindex(0);  // Simplified for lab 1
+      request.set_prevlogindex(0);
       request.set_prevlogterm(0);
       request.set_leadercommit(0);
-      // Empty entries for heartbeat
       
       raftpb::AppendEntriesReply reply;
       auto context = create_context(peer_id);
@@ -413,7 +375,6 @@ void Raft::send_heartbeats() {
       
       std::lock_guard<std::mutex> lock(mtx);
       
-      // If we discover a higher term, step down
       if (reply.term() > current_term_) {
         logger->info("Discovered higher term {} while sending heartbeat, stepping down", 
                     reply.term());
