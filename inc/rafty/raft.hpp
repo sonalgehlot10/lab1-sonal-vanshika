@@ -45,6 +45,12 @@ private:
   Raft* raft_;
 };
 
+enum class Role {
+  FOLLOWER,
+  CANDIDATE,
+  LEADER
+};
+
 class Raft {
 public:
   Raft(const Config &config, MessageQueue<ApplyResult> &ready);
