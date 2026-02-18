@@ -6,6 +6,11 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <atomic>
+#include <thread>
+#include <condition_variable>
+#include <chrono>
+#include <vector>
 
 #include <grpcpp/grpcpp.h>
 
@@ -80,6 +85,16 @@ private:
   std::unique_ptr<grpc::ClientContext> create_context(uint64_t to) const;
   void apply(const ApplyResult &result);
 
+  void election_timer_thread();
+  void heartbeat_timer_thread();
+  void start_election();
+  void send_heartbeats();
+  void reset_election_timer();
+  void become_follower(uint64_t new_term);
+  void become_candidate();
+  void become_leader();
+  int get_random_election_timeout() const;
+
 protected:
   // WARN: do not modify `mtx` and `logger`.
   mutable std::mutex mtx;
@@ -99,6 +114,21 @@ private:
   std::unordered_map<uint64_t, RaftServiceStub> peers_;
   std::unique_ptr<Server> server_;
   std::unique_ptr<RaftServiceImpl> service_;
+
+  uint64_t current_term_;
+  uint64_t voted_for_;
+  Role role_;
+  uint64_t leader_id_;
+
+  
+  std::chrono::steady_clock::time_point last_heartbeat_;
+  std::atomic<bool> running_;
+  
+  std::thread election_thread_;
+  std::thread heartbeat_thread_;
+  
+  std::condition_variable election_cv_;
+  std::mutex election_mtx_;
 };
 } // namespace rafty
 
