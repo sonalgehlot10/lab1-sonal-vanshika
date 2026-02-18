@@ -10,10 +10,93 @@ using grpc::ServerContext;
 using grpc::experimental::ClientInterceptorFactoryInterface;
 using grpc::experimental::CreateCustomChannelWithInterceptors;
 
+grpc::Status RaftServiceImpl::RequestVote(
+    grpc::ServerContext* context,
+    const raftpb::RequestVoteRequest* request,
+    raftpb::RequestVoteReply* reply) {
+  std::lock_guard<std::mutex> lock(raft_->mtx);
+
+  raft_->logger->debug("Received RequestVote from {} for term {}",
+                       request->candidateid(), request->term());
+
+  if (request->term() < raft_->current_term_) {
+    reply->set_term(raft_->current_term_);
+    reply->set_votegranted(false);
+    raft_->logger->debug("Rejected vote for {} – stale term {} < {}",
+                         request->candidateid(), request->term(),
+                         raft_->current_term_);
+    return grpc::Status::OK;
+  }
+
+  if (request->term() > raft_->current_term_) {
+    raft_->logger->info("Discovered higher term {} from candidate {}, stepping down",
+                        request->term(), request->candidateid());
+    raft_->become_follower(request->term());
+    raft_->reset_election_timer();
+  }
+
+  bool vote_granted = false;
+  if (raft_->voted_for_ == 0 || raft_->voted_for_ == request->candidateid()) {
+    vote_granted = true;
+    raft_->voted_for_ = request->candidateid();
+    raft_->reset_election_timer();
+    raft_->logger->info("Granted vote to {} for term {}",
+                        request->candidateid(), raft_->current_term_);
+  } else {
+    raft_->logger->debug("Rejected vote for {} – already voted for {} in term {}",
+                         request->candidateid(), raft_->voted_for_,
+                         raft_->current_term_);
+  }
+
+  reply->set_term(raft_->current_term_);
+  reply->set_votegranted(vote_granted);
+  return grpc::Status::OK;
+}
+
+grpc::Status RaftServiceImpl::AppendEntries(
+    grpc::ServerContext* context,
+    const raftpb::AppendEntriesRequest* request,
+    raftpb::AppendEntriesReply* reply) {
+  std::lock_guard<std::mutex> lock(raft_->mtx);
+
+  raft_->logger->debug("Received AppendEntries from {} for term {} (heartbeat: {})",
+                       request->leaderid(), request->term(),
+                       request->entries_size() == 0);
+
+  if (request->term() < raft_->current_term_) {
+    reply->set_term(raft_->current_term_);
+    reply->set_success(false);
+    raft_->logger->debug("Rejected AppendEntries from {} – stale term {} < {}",
+                         request->leaderid(), request->term(),
+                         raft_->current_term_);
+    return grpc::Status::OK;
+  }
+
+  if (request->term() > raft_->current_term_) {
+    raft_->logger->info("Discovered higher term {} from leader {}, stepping down",
+                        request->term(), request->leaderid());
+    raft_->become_follower(request->term());
+  }
+
+  raft_->reset_election_timer();
+  raft_->leader_id_ = request->leaderid();
+
+  if (raft_->role_ == Role::CANDIDATE) {
+    raft_->logger->info("Recognized leader {} in term {}, reverting to follower",
+                        request->leaderid(), raft_->current_term_);
+    raft_->role_ = Role::FOLLOWER;
+  }
+
+  reply->set_term(raft_->current_term_);
+  reply->set_success(true);
+  return grpc::Status::OK;
+}
+
 Raft::Raft(const Config &config, MessageQueue<ApplyResult> &ready)
     : logger(utils::logger::get_logger(config.id)), id(config.id), listening_addr(config.addr),
-      peer_addrs(config.peer_addrs), dead(false), ready_queue(ready)
+      peer_addrs(config.peer_addrs), dead(false), ready_queue(ready),
   // TODO: add more field if desired
+      current_term_(0), voted_for_(0), role_(Role::FOLLOWER), leader_id_(0), running_(false)
 {
   // TODO: finish it
   this->service_ = std::make_unique<RaftServiceImpl>(this);
@@ -38,6 +121,13 @@ void Raft::run() {
 
 State Raft::get_state() const {
   // TODO: lab 1
+  std::lock_guard<std::mutex> lock(mtx);
+  
+  State state;
+  state.term = current_term_;
+  state.is_leader = (role_ == Role::LEADER);
+  
+  return state;
 }
 
 ProposalResult Raft::propose(const std::string &data) {

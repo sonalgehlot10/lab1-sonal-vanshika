@@ -57,6 +57,8 @@ enum class Role {
 };
 
 class Raft {
+  friend class RaftServiceImpl;
+  
 public:
   Raft(const Config &config, MessageQueue<ApplyResult> &ready);
   ~Raft();
