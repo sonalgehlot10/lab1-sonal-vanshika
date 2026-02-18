@@ -88,7 +88,6 @@ private:
   std::unique_ptr<grpc::ClientContext> create_context(uint64_t to) const;
   void apply(const ApplyResult &result);
 
-  // Helper functions for Raft algorithm
   void election_timer_thread();
   void heartbeat_timer_thread();
   void reset_election_timer();
@@ -120,22 +119,18 @@ private:
   std::unique_ptr<Server> server_;
   std::unique_ptr<RaftServiceImpl> service_;
 
-  // Raft state variables
   uint64_t current_term_;
   uint64_t voted_for_;
   Role role_;
   uint64_t leader_id_;
 
   
-  // Timing
   std::chrono::steady_clock::time_point last_heartbeat_;
   std::atomic<bool> running_;
   
-  // Threads
   std::thread election_thread_;
   std::thread heartbeat_thread_;
   
-  // Synchronization
   std::condition_variable election_cv_;
   std::mutex election_mtx_;
 
