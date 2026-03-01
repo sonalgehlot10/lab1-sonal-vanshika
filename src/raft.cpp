@@ -99,6 +99,13 @@ Raft::Raft(const Config &config, MessageQueue<ApplyResult> &ready)
       current_term_(0), voted_for_(0), role_(Role::FOLLOWER), leader_id_(0), running_(false)
 {
   // TODO: finish it
+  
+  LogEntry inital;
+  initial.term  = 0;
+  initial.index = 0;
+  initial.data  = "";
+  log_.push_back(initial);
+
   this->service_ = std::make_unique<RaftServiceImpl>(this);
   last_heartbeat_ = std::chrono::steady_clock::now();
 }
@@ -132,7 +139,33 @@ State Raft::get_state() const {
 
 ProposalResult Raft::propose(const std::string &data) {
   // TODO: lab 2
-  return {0,0,false};
+  std::lock_guard<std::mutex> lock(mtx);
+
+  ProposalResult result;
+  result.index=0;
+  result.term=current_term_;
+  result.is_leader= (role_ == Role::LEADER);
+
+  if (!result.is_leader) return result;
+
+  LogEntry entry;
+  entry.term  = current_term_;
+  entry.index = log_.size();
+  entry.data  = data;
+  log_.push_back(entry);
+
+  result.index = entry.index;
+  result.term  = entry.term;
+  logger->info("Leader {} appended log entry index={} term={}", id, entry.index, entry.term);
+
+  for (const auto& peer : peer_addrs) {
+    uint64_t peer_id = peer.first;
+    std::thread([this, peer_id]() {
+      //helper function To DO
+    }).detach();
+  }
+
+  return result;
 }
 
 ProposalResult Raft::propose_sync(const std::string &data) {

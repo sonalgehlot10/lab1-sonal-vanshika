@@ -56,6 +56,12 @@ enum class Role {
   LEADER
 };
 
+struct LogEntry {
+  uint64_t term;
+  uint64_t index;
+  std::string data;
+};
+
 class Raft {
   friend class RaftServiceImpl;
   
@@ -121,7 +127,7 @@ private:
   uint64_t voted_for_;
   Role role_;
   uint64_t leader_id_;
-
+  std::vector<LogEntry> log_;
   
   std::chrono::steady_clock::time_point last_heartbeat_;
   std::atomic<bool> running_;
