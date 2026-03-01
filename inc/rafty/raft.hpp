@@ -102,6 +102,9 @@ private:
   void become_candidate();
   void become_leader();
   int get_random_election_timeout() const;
+  void replicate_to_peer(uint64_t peer_id, uint64_t term);
+  void update_commit_index();
+  void apply_committed_entries();
 
 protected:
   // WARN: do not modify `mtx` and `logger`.
@@ -128,6 +131,11 @@ private:
   Role role_;
   uint64_t leader_id_;
   std::vector<LogEntry> log_;
+
+  unit64_t commit_index_;
+  uint64_t last_applied_;
+  std::unordered_map<uint64_t, uint64_t> next_index_;
+  std::unordered_map<uint64_t, uint64_t> match_index_;
   
   std::chrono::steady_clock::time_point last_heartbeat_;
   std::atomic<bool> running_;

@@ -96,11 +96,11 @@ Raft::Raft(const Config &config, MessageQueue<ApplyResult> &ready)
     : logger(utils::logger::get_logger(config.id)), id(config.id), listening_addr(config.addr),
       peer_addrs(config.peer_addrs), dead(false), ready_queue(ready),
   // TODO: add more field if desired
-      current_term_(0), voted_for_(0), role_(Role::FOLLOWER), leader_id_(0), running_(false)
+      current_term_(0), voted_for_(0), role_(Role::FOLLOWER), leader_id_(0), commit_index_(0), last_applied_(0), running_(false)
 {
   // TODO: finish it
   
-  LogEntry inital;
+  LogEntry initial;
   initial.term  = 0;
   initial.index = 0;
   initial.data  = "";
@@ -255,6 +255,12 @@ void Raft::become_leader() {
   
   role_ = Role::LEADER;
   leader_id_ = id;
+
+  for (const auto& peer : peer_addrs) {
+    uint64_t peer_id = peer.first;
+    next_index_[peer_id] = log_.size();
+    match_index_[peer_id] = 0;
+  }
   
   send_heartbeats();
 }
