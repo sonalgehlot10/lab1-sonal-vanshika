@@ -132,7 +132,7 @@ private:
   uint64_t leader_id_;
   std::vector<LogEntry> log_;
 
-  unit64_t commit_index_;
+  uint64_t commit_index_;
   uint64_t last_applied_;
   std::unordered_map<uint64_t, uint64_t> next_index_;
   std::unordered_map<uint64_t, uint64_t> match_index_;

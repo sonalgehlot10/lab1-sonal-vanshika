@@ -53,38 +53,70 @@ grpc::Status RaftServiceImpl::RequestVote(
   return grpc::Status::OK;
 }
 
+
 grpc::Status RaftServiceImpl::AppendEntries(
     grpc::ServerContext* context,
     const raftpb::AppendEntriesRequest* request,
     raftpb::AppendEntriesReply* reply) {
   std::lock_guard<std::mutex> lock(raft_->mtx);
 
-  raft_->logger->debug("Received AppendEntries from {} for term {} (heartbeat: {})",
-                       request->leaderid(), request->term(),
-                       request->entries_size() == 0);
+  raft_->logger->debug("Received AppendEntries from {} for term {} (entries: {})",
+                       request->leaderid(), request->term(), request->entries_size());
 
   if (request->term() < raft_->current_term_) {
     reply->set_term(raft_->current_term_);
     reply->set_success(false);
-    raft_->logger->debug("Rejected AppendEntries from {} – stale term {} < {}",
-                         request->leaderid(), request->term(),
-                         raft_->current_term_);
     return grpc::Status::OK;
   }
 
   if (request->term() > raft_->current_term_) {
-    raft_->logger->info("Discovered higher term {} from leader {}, stepping down",
-                        request->term(), request->leaderid());
     raft_->become_follower(request->term());
   }
 
   raft_->reset_election_timer();
   raft_->leader_id_ = request->leaderid();
-
   if (raft_->role_ == Role::CANDIDATE) {
-    raft_->logger->info("Recognized leader {} in term {}, reverting to follower",
-                        request->leaderid(), raft_->current_term_);
     raft_->role_ = Role::FOLLOWER;
+  }
+
+  uint64_t prev_idx  = request->prevlogindex();
+  uint64_t prev_term = request->prevlogterm();
+
+  if (prev_idx >= raft_->log_.size() ||
+      raft_->log_[prev_idx].term != prev_term) {
+    reply->set_term(raft_->current_term_);
+    reply->set_success(false);
+    return grpc::Status::OK;
+  }
+
+  for (int i = 0; i < request->entries_size(); i++) {
+    const auto& e = request->entries(i);
+    uint64_t idx = e.index();
+
+    if (idx < raft_->log_.size()) {
+      if (raft_->log_[idx].term != e.term()) {
+        raft_->log_.resize(idx);
+      } else {
+        continue;
+      }
+    }
+    LogEntry entry;
+    entry.term  = e.term();
+    entry.index = e.index();
+    entry.data  = e.data();
+    raft_->log_.push_back(entry);
+  }
+
+  if (request->leadercommit() > raft_->commit_index_) {
+    uint64_t last_new_index = raftp_->log_.size() - 1;
+    if (request->entries_size() > 0) {
+      last_new_index = request->entries(request->entries_size() - 1).index();
+    }
+    raft_->commit_index_ = std::min(
+        request->leadercommit(),
+        last_new_index
+    );
+    raft_->apply_committed_entries();
   }
 
   reply->set_term(raft_->current_term_);
@@ -158,10 +190,12 @@ ProposalResult Raft::propose(const std::string &data) {
   result.term  = entry.term;
   logger->info("Leader {} appended log entry index={} term={}", id, entry.index, entry.term);
 
+  uint64_t current_term_copy = current_term_;
   for (const auto& peer : peer_addrs) {
     uint64_t peer_id = peer.first;
-    std::thread([this, peer_id]() {
+    std::thread([this, peer_id, current_term_copy]() {
       //helper function To DO
+      replicate_to_peer(peer_id, current_term_copy);
     }).detach();
   }
 
@@ -257,9 +291,8 @@ void Raft::become_leader() {
   leader_id_ = id;
 
   for (const auto& peer : peer_addrs) {
-    uint64_t peer_id = peer.first;
-    next_index_[peer_id] = log_.size();
-    match_index_[peer_id] = 0;
+    next_index_[peer.first] = log_.size();
+    match_index_[peer.first] = 0;
   }
   
   send_heartbeats();
@@ -359,29 +392,44 @@ void Raft::send_heartbeats() {
         return;
       }
       
+      uint64_t ni, prev_idx, prev_term, leader_commit;
+      std::vector<LogEntry> entries_to_send;
+      {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (role_ != Role::LEADER || current_term_ != heartbeat_term) return;
+        ni          = next_index_.count(peer_id) ? next_index_[peer_id] : log_.size();
+        prev_idx    = ni - 1;
+        prev_term   = (prev_idx < log_.size()) ? log_[prev_idx].term : 0;
+        leader_commit = commit_index_;
+
+        for (uint64_t i = ni; i < log_.size(); i++) {
+          entries_to_send.push_back(log_[i]);
+        }
+      }
+
+      // Checking if peer exist
+      {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (peers_.find(peer_id) == peers_.end()) return;
+      }
+
       raftpb::AppendEntriesRequest request;
       request.set_term(heartbeat_term);
       request.set_leaderid(this->id);
-      request.set_prevlogindex(0);
-      request.set_prevlogterm(0);
-      request.set_leadercommit(0);
+      request.set_prevlogindex(prev_idx);
+      request.set_prevlogterm(prev_term);
+      request.set_leadercommit(leader_commit);
+
+      for (const auto& e : entries_to_send) {
+        auto* pb = request.add_entries();
+        pb->set_term(e.term);
+        pb->set_index(e.index);
+        pb->set_data(e.data);
+      }
       
       raftpb::AppendEntriesReply reply;
       auto context = create_context(peer_id);
-      
-      grpc::Status status;
-      bool peer_exists = false;
-      {
-        std::lock_guard<std::mutex> lock(mtx);
-        peer_exists = (peers_.find(peer_id) != peers_.end());
-      }
-      
-      if (!peer_exists) {
-        return;
-      }
-      
-      status = peers_[peer_id]->AppendEntries(context.get(), request, &reply);
-      
+      auto status  = peers_[peer_id]->AppendEntries(context.get(), request, &reply);
       
       if (!status.ok()) {
         logger->debug("AppendEntries to {} failed: {}", peer_id, status.error_message());
@@ -395,8 +443,132 @@ void Raft::send_heartbeats() {
                     reply.term());
         become_follower(reply.term());
         reset_election_timer();
+        return;
       }
+
+      if (role_ != Role::LEADER || current_term_ != heartbeat_term) return;
+
+      if (reply.success()) {
+        uint64_t new_match = prev_idx + entries_to_send.size();
+        if (new_match > match_index_[peer_id]) {
+          match_index_[peer_id] = new_match;
+          next_index_[peer_id] = new_match + 1;
+        }
+        update_commit_index();
+      } else {
+        if (next_index_[peer_id] > 1) {
+          next_index_[peer_id]--;
+        }
+      }
+
+
     }).detach();
+  }
+}
+
+void Raft::replicate_to_peer(uint64_t peer_id, uint64_t term) {
+  while (!is_dead() && running_.load()) {
+    uint64_t ni, prev_idx, prev_term, leader_commit;
+    std::vector<LogEntry> entries_to_send;
+
+    {
+      std::lock_guard<std::mutex> lock(mtx);
+
+      if (role_ != Role::LEADER || current_term_ != term) return;
+
+      ni            = next_index_[peer_id];
+      prev_idx      = ni - 1;
+      prev_term     = (prev_idx < log_.size()) ? log_[prev_idx].term : 0;
+      leader_commit = commit_index_;
+
+      for (uint64_t i = ni; i < log_.size(); i++) {
+        entries_to_send.push_back(log_[i]);
+      }
+    }
+
+    raftpb::AppendEntriesRequest request;
+    request.set_term(term);
+    request.set_leaderid(id);
+    request.set_prevlogindex(prev_idx);
+    request.set_prevlogterm(prev_term);
+    request.set_leadercommit(leader_commit);
+    for (const auto& e : entries_to_send) {
+      auto* pb = request.add_entries();
+      pb->set_term(e.term);
+      pb->set_index(e.index);
+      pb->set_data(e.data);
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(mtx);
+      if (peers_.find(peer_id) == peers_.end()) return;
+    }
+
+    raftpb::AppendEntriesReply reply;
+    auto context = create_context(peer_id);
+    auto status  = peers_[peer_id]->AppendEntries(context.get(), request, &reply);
+
+    if (!status.ok()) {
+      logger->debug("replicate_to_peer: AppendEntries to {} failed", peer_id);
+      return;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx);
+
+    if (reply.term() > current_term_) {
+      become_follower(reply.term());
+      reset_election_timer();
+      return;
+    }
+
+    if (role_ != Role::LEADER || current_term_ != term) return;
+
+    if (reply.success()) {
+      uint64_t new_match = prev_idx + entries_to_send.size();
+      if (new_match > match_index_[peer_id]) {
+        match_index_[peer_id] = new_match;
+      }
+      next_index_[peer_id] = match_index_[peer_id] + 1;
+      update_commit_index();
+      return;
+    } else {
+      if (next_index_[peer_id] > 1) {
+        next_index_[peer_id]--;
+      }
+    }
+  }
+}
+
+void Raft::update_commit_index() {
+  int total = (int)peer_addrs.size() + 1;
+  int majority = total / 2 + 1;
+
+  for (uint64_t n = log_.size() - 1; n > commit_index_; n--) {
+    if (log_[n].term != current_term_) continue;
+
+    int count = 1;
+    for (const auto& peer : peer_addrs) {
+      if (match_index_[peer.first] >= n) count++;
+    }
+
+    if (count >= majority) {
+      commit_index_ = n;
+      logger->info("Leader {} advancing commit_index to {}", id, commit_index_);
+      apply_committed_entries();
+      break;
+    }
+  }
+}
+
+void Raft::apply_committed_entries() {
+  while (last_applied_ < commit_index_) {
+    last_applied_++;
+    ApplyResult result;
+    result.valid = true;
+    result.index = last_applied_;
+    result.data  = log_[last_applied_].data;
+    logger->info("Applying log entry index={} data={}", result.index, result.data);
+    apply(result);
   }
 }
 
