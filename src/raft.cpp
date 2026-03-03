@@ -35,8 +35,36 @@ grpc::Status RaftServiceImpl::RequestVote(
     raft_->reset_election_timer();
   }
 
+  if (request->term() == raft_->current_term_ &&
+      raft_->leader_id_ != 0 &&
+      raft_->leader_id_ != request->candidateid()) {
+    raft_->logger->debug("Rejected vote for {} – leader {} already known for term {}",
+                         request->candidateid(), raft_->leader_id_,
+                         raft_->current_term_);
+    reply->set_term(raft_->current_term_);
+    reply->set_votegranted(false);
+    return grpc::Status::OK;
+  }
+
   bool vote_granted = false;
-  if (raft_->voted_for_ == 0 || raft_->voted_for_ == request->candidateid()) {
+
+  uint64_t my_last_index = raft_->log_.back().index;
+  uint64_t my_last_term  = raft_->log_.back().term;
+  bool log_ok = false;
+  if (request->lastlogterm() > my_last_term) {
+    log_ok = true;
+  } else if (request->lastlogterm() == my_last_term &&
+             request->lastlogindex() >= my_last_index) {
+    log_ok = true;
+  }
+
+  if (!log_ok) {
+    raft_->logger->debug("Rejected vote for {} – candidate log not up-to-date "
+                         "(candidate term/index {}/{}, ours {}/{})",
+                         request->candidateid(), request->lastlogterm(),
+                         request->lastlogindex(), my_last_term, my_last_index);
+  } else if (raft_->voted_for_ == 0 ||
+             raft_->voted_for_ == request->candidateid()) {
     vote_granted = true;
     raft_->voted_for_ = request->candidateid();
     raft_->reset_election_timer();
@@ -71,10 +99,18 @@ grpc::Status RaftServiceImpl::AppendEntries(
 
   if (request->term() > raft_->current_term_) {
     raft_->become_follower(request->term());
+  } else if (request->term() == raft_->current_term_) {
+    if (raft_->role_ == Role::LEADER && request->leaderid() != raft_->id) {
+      raft_->logger->info("Discovered another leader {} in same term {}, "
+                          "stepping down",
+                          request->leaderid(), request->term());
+      raft_->become_follower(request->term());
+    }
   }
 
   raft_->reset_election_timer();
   raft_->leader_id_ = request->leaderid();
+  raft_->voted_for_ = request->leaderid();
   if (raft_->role_ == Role::CANDIDATE) {
     raft_->role_ = Role::FOLLOWER;
   }
@@ -108,13 +144,9 @@ grpc::Status RaftServiceImpl::AppendEntries(
   }
 
   if (request->leadercommit() > raft_->commit_index_) {
-    uint64_t last_new_index = raftp_->log_.size() - 1;
-    if (request->entries_size() > 0) {
-      last_new_index = request->entries(request->entries_size() - 1).index();
-    }
     raft_->commit_index_ = std::min(
         request->leadercommit(),
-        last_new_index
+        (uint64_t)raft_->log_.size() - 1
     );
     raft_->apply_committed_entries();
   }
@@ -323,9 +355,15 @@ void Raft::start_election() {
       raftpb::RequestVoteRequest request;
       request.set_term(election_term);
       request.set_candidateid(this->id);
-      request.set_lastlogindex(0);
-      request.set_lastlogterm(0);
-      
+      uint64_t last_idx, last_term;
+      {
+        std::lock_guard<std::mutex> lock(mtx);
+        last_idx  = log_.back().index;
+        last_term = log_.back().term;
+      }
+      request.set_lastlogindex(last_idx);
+      request.set_lastlogterm(last_term);
+
       raftpb::RequestVoteReply reply;
       auto context = create_context(peer_id);
       
@@ -473,17 +511,19 @@ void Raft::replicate_to_peer(uint64_t peer_id, uint64_t term) {
 
     {
       std::lock_guard<std::mutex> lock(mtx);
-
       if (role_ != Role::LEADER || current_term_ != term) return;
-
       ni            = next_index_[peer_id];
       prev_idx      = ni - 1;
       prev_term     = (prev_idx < log_.size()) ? log_[prev_idx].term : 0;
       leader_commit = commit_index_;
-
       for (uint64_t i = ni; i < log_.size(); i++) {
         entries_to_send.push_back(log_[i]);
       }
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(mtx);
+      if (peers_.find(peer_id) == peers_.end()) return;
     }
 
     raftpb::AppendEntriesRequest request;
@@ -497,11 +537,6 @@ void Raft::replicate_to_peer(uint64_t peer_id, uint64_t term) {
       pb->set_term(e.term);
       pb->set_index(e.index);
       pb->set_data(e.data);
-    }
-
-    {
-      std::lock_guard<std::mutex> lock(mtx);
-      if (peers_.find(peer_id) == peers_.end()) return;
     }
 
     raftpb::AppendEntriesReply reply;
