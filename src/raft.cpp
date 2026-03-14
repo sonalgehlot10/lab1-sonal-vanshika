@@ -32,7 +32,7 @@ grpc::Status RaftServiceImpl::RequestVote(
     raft_->logger->info("Discovered higher term {} from candidate {}, stepping down",
                         request->term(), request->candidateid());
     raft_->become_follower(request->term());
-    raft_->reset_election_timer();
+    //raft_->reset_election_timer();
   }
 
   if (request->term() == raft_->current_term_ &&
@@ -110,7 +110,7 @@ grpc::Status RaftServiceImpl::AppendEntries(
 
   raft_->reset_election_timer();
   raft_->leader_id_ = request->leaderid();
-  raft_->voted_for_ = request->leaderid();
+  //raft_->voted_for_ = request->leaderid();
   if (raft_->role_ == Role::CANDIDATE) {
     raft_->role_ = Role::FOLLOWER;
   }
@@ -226,7 +226,6 @@ ProposalResult Raft::propose(const std::string &data) {
   for (const auto& peer : peer_addrs) {
     uint64_t peer_id = peer.first;
     std::thread([this, peer_id, current_term_copy]() {
-      //helper function To DO
       replicate_to_peer(peer_id, current_term_copy);
     }).detach();
   }
@@ -291,6 +290,15 @@ void Raft::heartbeat_timer_thread() {
     if (role_ == Role::LEADER) {
       send_heartbeats();
     }
+    // bool is_leader = false;
+    // {
+    //   std::lock_guard<std::mutex> lock(mtx);
+    //   is_leader = (role_ == Role::LEADER);
+    // }
+
+    // if (is_leader) {
+    //   send_heartbeats();
+    // }
   }
   
   logger->info("Heartbeat timer thread stopped for instance {}", id);
@@ -446,9 +454,17 @@ void Raft::send_heartbeats() {
       }
 
       // Checking if peer exist
+      // {
+      //   std::lock_guard<std::mutex> lock(mtx);
+      //   if (peers_.find(peer_id) == peers_.end()) return;
+      // }
+
+      raftpb::RaftService::Stub* stub = nullptr;
       {
         std::lock_guard<std::mutex> lock(mtx);
-        if (peers_.find(peer_id) == peers_.end()) return;
+        auto it = peers_.find(peer_id);
+        if (it == peers_.end()) return;
+        stub = it->second.get();
       }
 
       raftpb::AppendEntriesRequest request;
@@ -521,9 +537,16 @@ void Raft::replicate_to_peer(uint64_t peer_id, uint64_t term) {
       }
     }
 
+    // {
+    //   std::lock_guard<std::mutex> lock(mtx);
+    //   if (peers_.find(peer_id) == peers_.end()) return;
+    // }
+    raftpb::RaftService::Stub* stub = nullptr;
     {
       std::lock_guard<std::mutex> lock(mtx);
-      if (peers_.find(peer_id) == peers_.end()) return;
+      auto it = peers_.find(peer_id);
+      if (it == peers_.end()) return;
+      stub = it->second.get();
     }
 
     raftpb::AppendEntriesRequest request;
