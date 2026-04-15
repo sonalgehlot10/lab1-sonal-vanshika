@@ -70,9 +70,9 @@ public:
   ~KvServer() {
     std::lock_guard<std::mutex> lk(mu_);
     stopped_ = true;
-    for (auto &[idx, p] : pending_) {
+    for (auto &[idx, entry] : pending_) {
       try {
-        p.set_value(ApplyNotification{true, ""});
+        entry.promise.set_value(ApplyNotification{true, ""});
       } catch (...) {}
     }
     pending_.clear();
@@ -116,8 +116,9 @@ public:
 
       auto pit = pending_.find(result.index);
       if (pit != pending_.end()) {
+        bool mismatch = (pit->second.client_id != op.client_id || pit->second.seq_num   != op.seq_num);
         try {
-          pit->second.set_value(ApplyNotification{false, result_value});
+          pit->second.promise.set_value(ApplyNotification{mismatch, result_value});
         } catch (...) {}
         pending_.erase(pit);
       }
@@ -133,7 +134,7 @@ public:
                                     request->value(),
                                     request->client_id(), request->seq_num());
 
-    auto [index, term, is_leader] = submit_and_wait(data);
+    auto [index, term, is_leader] = propose_op(data);
     (void)term;
 
     if (!is_leader) {
@@ -141,7 +142,7 @@ public:
       return grpc::Status::OK;
     }
 
-    auto notif = wait_for_index(index);
+    auto notif = wait_for_index(index, request->client_id(), request->seq_num());
     if (!notif.has_value() || notif->is_leader_mismatch) {
       response->set_status(kvpb::KV_TIMEOUT);
     } else {
@@ -159,7 +160,7 @@ public:
     std::string data = serialize_op(OpType::GET, request->key(), "",
                                     request->client_id(), request->seq_num());
 
-    auto [index, term, is_leader] = submit_and_wait(data);
+    auto [index, term, is_leader] = propose_op(data);
     (void)term;
 
     if (!is_leader) {
@@ -167,7 +168,7 @@ public:
       return grpc::Status::OK;
     }
 
-    auto notif = wait_for_index(index);
+    auto notif = wait_for_index(index, request->client_id(), request->seq_num());
     if (!notif.has_value() || notif->is_leader_mismatch) {
       response->set_status(kvpb::KV_TIMEOUT);
     } else {
@@ -186,7 +187,7 @@ public:
                                     request->value(),
                                     request->client_id(), request->seq_num());
 
-    auto [index, term, is_leader] = submit_and_wait(data);
+    auto [index, term, is_leader] = propose_op(data);
     (void)term;
 
     if (!is_leader) {
@@ -194,7 +195,7 @@ public:
       return grpc::Status::OK;
     }
 
-    auto notif = wait_for_index(index);
+    auto notif = wait_for_index(index, request->client_id(), request->seq_num());
     if (!notif.has_value() || notif->is_leader_mismatch) {
       response->set_status(kvpb::KV_TIMEOUT);
     } else {
@@ -207,20 +208,22 @@ private:
 
   struct ProposeResult { uint64_t index; uint64_t term; bool is_leader; };
 
-  ProposeResult submit_and_wait(const std::string &data) {
+  ProposeResult propose_op(const std::string &data) {
     auto pr = raft_.propose(data);
     return {pr.index, pr.term, pr.is_leader};
   }
 
-  std::optional<ApplyNotification> wait_for_index(uint64_t index) {
+  std::optional<ApplyNotification> wait_for_index(uint64_t index, uint64_t client_id, uint64_t seq_num) {
     std::future<ApplyNotification> fut;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (stopped_) return std::nullopt;
-      auto &p = pending_[index];
-      fut = p.get_future();
+      auto &entry    = pending_[index];
+      entry.client_id = client_id;
+      entry.seq_num   = seq_num;
+      fut = entry.promise.get_future();
     }
-
+ 
     if (fut.wait_for(std::chrono::seconds(4)) == std::future_status::timeout) {
       std::lock_guard<std::mutex> lk(mu_);
       pending_.erase(index);
@@ -234,6 +237,12 @@ private:
     std::string value;
   };
 
+  struct PendingEntry {
+    std::promise<ApplyNotification> promise;
+    uint64_t client_id;
+    uint64_t seq_num;
+  };
+
   rafty::Raft &raft_;
   std::mutex   mu_;
   bool         stopped_;
@@ -241,8 +250,8 @@ private:
   std::unordered_map<std::string, std::string> store_;
 
   std::unordered_map<uint64_t, RiflEntry> rifl_table_;
-
-  std::unordered_map<uint64_t, std::promise<ApplyNotification>> pending_;
+  
+  std::unordered_map<uint64_t, PendingEntry> pending_;
 };
 
 } // namespace kv
