@@ -233,9 +233,27 @@ ProposalResult Raft::propose(const std::string &data) {
   return result;
 }
 
+
 ProposalResult Raft::propose_sync(const std::string &data) {
   // TODO: lab 3
-  return {0,0,false};
+  // return {0,0,false};
+  ProposalResult result = propose(data); 
+  if (!result.is_leader) return result;
+
+  uint64_t target_index = result.index;
+  uint64_t proposed_term = result.term;
+
+  while (true) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::lock_guard<std::mutex> lock(mtx);
+    if (current_term_ != proposed_term || role_ != Role::LEADER) {
+      result.is_leader = false;
+      return result;
+    }
+    if (last_applied_ >= target_index) {
+      return result; 
+    }
+  }
 }
 
 // TODO: add more functions if desired.
@@ -248,6 +266,7 @@ int Raft::get_random_election_timeout() const {
 
 void Raft::reset_election_timer() {
   last_heartbeat_ = std::chrono::steady_clock::now();
+  election_timeout_ms_ = get_random_election_timeout();
 }
 
 void Raft::election_timer_thread() {
@@ -255,7 +274,8 @@ void Raft::election_timer_thread() {
   
   while (running_.load()) {
     int timeout_ms = get_random_election_timeout();
-    std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+    // std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     
     if (!running_.load()) break;
     if (is_dead()) continue;

@@ -138,6 +138,7 @@ private:
   std::unordered_map<uint64_t, uint64_t> match_index_;
   
   std::chrono::steady_clock::time_point last_heartbeat_;
+  int election_timeout_ms_;
   std::atomic<bool> running_;
   
   std::thread election_thread_;
