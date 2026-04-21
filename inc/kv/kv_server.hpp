@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <future>
 #include <mutex>
 #include <string>
 #include <sstream>
@@ -23,11 +22,6 @@ struct Op {
   std::string value;
   uint64_t    client_id;
   uint64_t    seq_num;
-};
-
-struct ApplyNotification {
-  bool        is_leader_mismatch; 
-  std::string value;
 };
 
 static std::string serialize_op(OpType type, const std::string &key,
@@ -65,171 +59,166 @@ static Op deserialize_op(const std::string &data) {
 
 class KvServer : public kvpb::KvService::Service {
 public:
-  explicit KvServer(rafty::Raft &raft) : raft_(raft), stopped_(false) {}
-
-  ~KvServer() {
-    std::lock_guard<std::mutex> lk(mu_);
-    stopped_ = true;
-    for (auto &[idx, entry] : pending_) {
-      try {
-        entry.promise.set_value(ApplyNotification{true, ""});
-      } catch (...) {}
-    }
-    pending_.clear();
-  }
+  explicit KvServer(rafty::Raft &raft) : raft_(raft) {}
 
   void on_apply(const rafty::ApplyResult &result) {
     if (!result.valid) return;
 
     Op op = deserialize_op(result.data);
+    {
+    std::lock_guard<std::mutex> lk(mu_);
 
     std::string result_value;
-    bool is_duplicate = false;
-
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-
-      auto it = rifl_table_.find(op.client_id);
-      if (it != rifl_table_.end() && it->second.seq_num >= op.seq_num) {
-        result_value = it->second.value;
-        is_duplicate = true;
-      }
-
-      if (!is_duplicate) {
-        switch (op.type) {
-          case OpType::PUT:
-            store_[op.key] = op.value;
-            result_value = "";
-            break;
-          case OpType::APPEND:
-            store_[op.key] += op.value;
-            result_value = "";
-            break;
-          case OpType::GET: {
-            auto sit = store_.find(op.key);
-            result_value = (sit != store_.end()) ? sit->second : "";
-            break;
-          }
+    auto it = rifl_table_.find(op.client_id);
+    if (it != rifl_table_.end() && it->second.seq_num >= op.seq_num) {
+      result_value = it->second.value;
+    } else {
+      switch (op.type) {
+        case OpType::PUT:
+          store_[op.key] = op.value;
+          result_value = "";
+          break;
+        case OpType::APPEND:
+          store_[op.key] += op.value;
+          result_value = "";
+          break;
+        case OpType::GET: {
+          auto sit = store_.find(op.key);
+          result_value = (sit != store_.end()) ? sit->second : "";
+          break;
         }
-        rifl_table_[op.client_id] = {op.seq_num, result_value};
       }
-
-      auto pit = pending_.find(result.index);
-      if (pit != pending_.end()) {
-        bool mismatch = (pit->second.client_id != op.client_id || pit->second.seq_num   != op.seq_num);
-        try {
-          pit->second.promise.set_value(ApplyNotification{mismatch, result_value});
-        } catch (...) {}
-        pending_.erase(pit);
-      }
+      rifl_table_[op.client_id] = {op.seq_num, result_value};
     }
+
+    applied_cache_[result.index] = {op.client_id, op.seq_num, result_value};
+    apply_cv_.notify_all();
+    }
+    
   }
 
-  grpc::Status Put(grpc::ServerContext *context,
+  grpc::Status Put(grpc::ServerContext *ctx,
                    const kvpb::PutRequest *request,
                    kvpb::KvResponse *response) override {
-    (void)context;
+    (void)ctx;
 
-    std::string data = serialize_op(OpType::PUT, request->key(),
-                                    request->value(),
+    std::string data = serialize_op(OpType::PUT,
+                                    request->key(), request->value(),
                                     request->client_id(), request->seq_num());
 
-    auto [index, term, is_leader] = propose_op(data);
-    (void)term;
+    auto pr = raft_.propose_sync(data);
 
-    if (!is_leader) {
+    if (!pr.is_leader) {
       response->set_status(kvpb::KV_NOTLEADER);
       return grpc::Status::OK;
     }
 
-    auto notif = wait_for_index(index, request->client_id(), request->seq_num());
-    if (!notif.has_value() || notif->is_leader_mismatch) {
+    // {
+    //   std::lock_guard<std::mutex> lk(mu_);
+    //   applied_cache_.erase(pr.index);
+    // }
+    // response->set_status(kvpb::KV_SUCCESS);
+    // return grpc::Status::OK;
+
+    auto result = wait_for_applied(pr.index, request->client_id(),
+                                   request->seq_num());
+    if (!result.has_value()) {
       response->set_status(kvpb::KV_TIMEOUT);
-    } else {
-      response->set_status(kvpb::KV_SUCCESS);
+      return grpc::Status::OK;
     }
+    response->set_status(kvpb::KV_SUCCESS);
     return grpc::Status::OK;
   }
 
-
-  grpc::Status Get(grpc::ServerContext *context,
+  grpc::Status Get(grpc::ServerContext *ctx,
                    const kvpb::GetRequest *request,
                    kvpb::GetResponse *response) override {
-    (void)context;
+    (void)ctx;
 
-    std::string data = serialize_op(OpType::GET, request->key(), "",
+    std::string data = serialize_op(OpType::GET,
+                                    request->key(), "",
                                     request->client_id(), request->seq_num());
 
-    auto [index, term, is_leader] = propose_op(data);
-    (void)term;
+    auto pr = raft_.propose_sync(data);
 
-    if (!is_leader) {
+    if (!pr.is_leader) {
       response->set_status(kvpb::KV_NOTLEADER);
       return grpc::Status::OK;
     }
-
-    auto notif = wait_for_index(index, request->client_id(), request->seq_num());
-    if (!notif.has_value() || notif->is_leader_mismatch) {
+    
+    auto result = wait_for_applied(pr.index, request->client_id(),
+                                   request->seq_num());
+ 
+    if (!result.has_value()) {
       response->set_status(kvpb::KV_TIMEOUT);
-    } else {
-      response->set_status(kvpb::KV_SUCCESS);
-      response->set_value(notif->value);
+      return grpc::Status::OK;
     }
+    // std::string value;
+    // {
+    //   std::lock_guard<std::mutex> lk(mu_);
+    //   auto cit = applied_cache_.find(pr.index);
+    //   if (cit != applied_cache_.end()) {
+    //     value = cit->second.value;
+    //     applied_cache_.erase(cit);
+    //   }
+    // }
+    response->set_status(kvpb::KV_SUCCESS);
+    response->set_value(result.value());
     return grpc::Status::OK;
   }
 
-  grpc::Status Append(grpc::ServerContext *context,
+  grpc::Status Append(grpc::ServerContext *ctx,
                       const kvpb::AppendRequest *request,
                       kvpb::KvResponse *response) override {
-    (void)context;
+    (void)ctx;
 
-    std::string data = serialize_op(OpType::APPEND, request->key(),
-                                    request->value(),
+    std::string data = serialize_op(OpType::APPEND,
+                                    request->key(), request->value(),
                                     request->client_id(), request->seq_num());
 
-    auto [index, term, is_leader] = propose_op(data);
-    (void)term;
+    auto pr = raft_.propose_sync(data);
 
-    if (!is_leader) {
+    if (!pr.is_leader) {
       response->set_status(kvpb::KV_NOTLEADER);
       return grpc::Status::OK;
     }
 
-    auto notif = wait_for_index(index, request->client_id(), request->seq_num());
-    if (!notif.has_value() || notif->is_leader_mismatch) {
+    // {
+    //   std::lock_guard<std::mutex> lk(mu_);
+    //   applied_cache_.erase(pr.index);
+    // }
+    // response->set_status(kvpb::KV_SUCCESS);
+    // return grpc::Status::OK;
+    auto result = wait_for_applied(pr.index, request->client_id(),
+                                   request->seq_num());
+    if (!result.has_value()) {
       response->set_status(kvpb::KV_TIMEOUT);
-    } else {
-      response->set_status(kvpb::KV_SUCCESS);
+      return grpc::Status::OK;
     }
+    response->set_status(kvpb::KV_SUCCESS);
     return grpc::Status::OK;
   }
 
 private:
 
-  struct ProposeResult { uint64_t index; uint64_t term; bool is_leader; };
-
-  ProposeResult propose_op(const std::string &data) {
-    auto pr = raft_.propose(data);
-    return {pr.index, pr.term, pr.is_leader};
-  }
-
-  std::optional<ApplyNotification> wait_for_index(uint64_t index, uint64_t client_id, uint64_t seq_num) {
-    std::future<ApplyNotification> fut;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      if (stopped_) return std::nullopt;
-      auto &entry    = pending_[index];
-      entry.client_id = client_id;
-      entry.seq_num   = seq_num;
-      fut = entry.promise.get_future();
-    }
+  std::optional<std::string> wait_for_applied(uint64_t index,
+                                              uint64_t client_id,
+                                              uint64_t seq_num) {
+    std::unique_lock<std::mutex> lk(mu_);
+    bool ok = apply_cv_.wait_for(lk, std::chrono::seconds(4),
+        [&]() {
+          auto it = applied_cache_.find(index);
+          return it != applied_cache_.end()
+              && it->second.client_id == client_id
+              && it->second.seq_num   == seq_num;
+        });
  
-    if (fut.wait_for(std::chrono::seconds(4)) == std::future_status::timeout) {
-      std::lock_guard<std::mutex> lk(mu_);
-      pending_.erase(index);
-      return std::nullopt;
-    }
-    return fut.get();
+    if (!ok) return std::nullopt;
+ 
+    auto it = applied_cache_.find(index);
+    std::string value = it->second.value;
+    applied_cache_.erase(it);
+    return value;
   }
 
   struct RiflEntry {
@@ -237,21 +226,21 @@ private:
     std::string value;
   };
 
-  struct PendingEntry {
-    std::promise<ApplyNotification> promise;
-    uint64_t client_id;
-    uint64_t seq_num;
+  struct CachedResult {
+    uint64_t    client_id;
+    uint64_t    seq_num;
+    std::string value;
   };
 
   rafty::Raft &raft_;
   std::mutex   mu_;
-  bool         stopped_;
+  std::condition_variable apply_cv_;
 
   std::unordered_map<std::string, std::string> store_;
 
   std::unordered_map<uint64_t, RiflEntry> rifl_table_;
-  
-  std::unordered_map<uint64_t, PendingEntry> pending_;
+
+  std::unordered_map<uint64_t, CachedResult> applied_cache_;
 };
 
 } // namespace kv

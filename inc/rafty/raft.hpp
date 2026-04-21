@@ -145,6 +145,9 @@ private:
   
   std::condition_variable election_cv_;
   std::mutex election_mtx_;
+
+  std::condition_variable commit_cv_;
+  std::condition_variable apply_cv_;
 };
 } // namespace rafty
 

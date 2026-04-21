@@ -235,7 +235,30 @@ ProposalResult Raft::propose(const std::string &data) {
 
 ProposalResult Raft::propose_sync(const std::string &data) {
   // TODO: lab 3
-  return {0,0,false};
+  ProposalResult result = propose(data);
+  if (!result.is_leader) return result;
+
+  const uint64_t target_index = result.index;
+  const uint64_t propose_term = result.term;
+
+  static constexpr auto kApplyTimeout = std::chrono::seconds(4);
+  std::unique_lock<std::mutex> lock(mtx);
+
+  bool applied = commit_cv_.wait_for(lock, kApplyTimeout, [&] {
+    if (last_applied_ >= target_index) return true;
+    if (role_ != Role::LEADER || current_term_ != propose_term) return true;
+    if (!running_.load() || is_dead()) return true;
+    return false;
+  });
+
+  bool still_leader = (role_ == Role::LEADER && current_term_ == propose_term);
+  bool entry_applied = (last_applied_ >= target_index);
+
+  if (!applied || !still_leader || !entry_applied) {
+    result.is_leader = false;
+  }
+ 
+  return result;
 }
 
 // TODO: add more functions if desired.
@@ -628,6 +651,7 @@ void Raft::apply_committed_entries() {
     logger->info("Applying log entry index={} data={}", result.index, result.data);
     apply(result);
   }
+  commit_cv_.notify_all();
 }
 
 } // namespace rafty
