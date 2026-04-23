@@ -408,8 +408,15 @@ void Raft::start_election() {
       if (!peer_exists) {
         return;
       }
-      status = peers_[peer_id]->RequestVote(context.get(), request, &reply);
-      
+      //status = peers_[peer_id]->RequestVote(context.get(), request, &reply);
+      raftpb::RaftService::Stub* stub = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = peers_.find(peer_id);
+        if (it == peers_.end()) return;
+        stub = it->second.get();
+      }
+      status = stub->RequestVote(context.get(), request, &reply);
       
       if (!status.ok()) {
         logger->debug("RequestVote to {} failed: {}", peer_id, status.error_message());
@@ -506,7 +513,8 @@ void Raft::send_heartbeats() {
       
       raftpb::AppendEntriesReply reply;
       auto context = create_context(peer_id);
-      auto status  = peers_[peer_id]->AppendEntries(context.get(), request, &reply);
+      //auto status  = peers_[peer_id]->AppendEntries(context.get(), request, &reply);
+      auto status = stub->AppendEntries(context.get(), request, &reply);
       
       if (!status.ok()) {
         logger->debug("AppendEntries to {} failed: {}", peer_id, status.error_message());
@@ -587,8 +595,9 @@ void Raft::replicate_to_peer(uint64_t peer_id, uint64_t term) {
 
     raftpb::AppendEntriesReply reply;
     auto context = create_context(peer_id);
-    auto status  = peers_[peer_id]->AppendEntries(context.get(), request, &reply);
-
+    //auto status  = peers_[peer_id]->AppendEntries(context.get(), request, &reply);
+    auto status = stub->AppendEntries(context.get(), request, &reply);
+    
     if (!status.ok()) {
       logger->debug("replicate_to_peer: AppendEntries to {} failed", peer_id);
       return;
